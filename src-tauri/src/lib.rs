@@ -17,6 +17,7 @@ pub fn run() {
             commands::analyze_file,
             commands::master_file,
             commands::master_batch,
+            commands::master_stems,
             commands::get_config,
             commands::save_config,
             commands::check_backends,

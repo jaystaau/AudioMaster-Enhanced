@@ -23,6 +23,9 @@ enum Commands {
     /// Master an audio track
     Master(commands::master::MasterArgs),
 
+    /// Sum multiple stems and master the combined mix
+    StemMaster(commands::stem_master::StemMasterArgs),
+
     /// Analyze an audio file (loudness, spectrum, dynamics)
     Analyze(commands::analyze::AnalyzeArgs),
 
@@ -49,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Master(args) => commands::master::run(args).await,
+        Commands::StemMaster(args) => commands::stem_master::run(args).await,
         Commands::Analyze(args) => commands::analyze::run(args).await,
         Commands::Config(args) => commands::config::run(args),
         Commands::Backends => commands::backends::run().await,

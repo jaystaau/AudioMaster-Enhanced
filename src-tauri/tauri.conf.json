@@ -34,6 +34,7 @@
       "../python/matchering_bridge.py",
       "../python/apply_fx.py",
       "../python/ml_inference.py",
+      "../python/sum_stems.py",
       "../python/requirements.txt"
     ],
     "icon": [

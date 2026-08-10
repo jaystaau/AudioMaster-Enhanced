@@ -4,6 +4,7 @@ use mastering_core::backends::MasteringEngine;
 use mastering_core::config::Config;
 use mastering_core::error::MasteringError;
 use mastering_core::pipeline::{self, MasteringJob};
+use mastering_core::stems::{self, StemJob};
 use mastering_core::types::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -368,6 +369,96 @@ pub async fn master_batch(requests: Vec<MasterRequest>) -> Vec<BatchResult> {
     }
 
     results
+}
+
+#[derive(Deserialize)]
+pub struct StemMasterRequest {
+    pub stem_paths: Vec<String>,
+    pub output_path: Option<String>,
+    pub apply_ai_eq: bool,
+    pub backend: Option<String>,
+    pub ai_provider: Option<String>,
+    pub lmstudio_model: Option<String>,
+    pub bit_depth: Option<u16>,
+    pub target_lufs: Option<f64>,
+    pub preset: Option<String>,
+    pub no_limiter: bool,
+}
+
+#[tauri::command]
+pub async fn master_stems(request: StemMasterRequest) -> Result<MasterResult, String> {
+    let config = Config::load().map_err(|e| mastering_error_to_response(e.into()))?;
+
+    if request.stem_paths.is_empty() {
+        return Err(mastering_error_to_response(MasteringError::ValidationError {
+            message: "No stems provided".to_string(),
+            field: Some("stem_paths".to_string()),
+        }));
+    }
+
+    let backend: Backend = request
+        .backend
+        .as_deref()
+        .unwrap_or("auto")
+        .parse()
+        .map_err(|e| mastering_error_to_response(MasteringError::InvalidConfig {
+            message: format!("Invalid backend: {}", e),
+            config_key: Some("backend".to_string()),
+        }))?;
+
+    let ai_provider: Option<AiProvider> = request
+        .ai_provider
+        .as_deref()
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| mastering_error_to_response(MasteringError::InvalidConfig {
+            message: format!("Invalid AI provider: {}", e),
+            config_key: Some("ai_provider".to_string()),
+        }))?;
+
+    let preset: Option<Preset> = request
+        .preset
+        .as_deref()
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| mastering_error_to_response(MasteringError::InvalidConfig {
+            message: format!("Invalid preset: {}", e),
+            config_key: Some("preset".to_string()),
+        }))?;
+
+    let stem_paths: Vec<PathBuf> = request.stem_paths.iter().map(PathBuf::from).collect();
+    for path in &stem_paths {
+        if !path.exists() {
+            return Err(mastering_error_to_response(MasteringError::FileIo {
+                message: "Stem file not found".to_string(),
+                path: Some(path.clone()),
+            }));
+        }
+    }
+
+    let job = StemJob {
+        stem_paths,
+        output_path: request.output_path.as_ref().map(PathBuf::from),
+        apply_ai_eq: request.apply_ai_eq,
+        ai_provider,
+        lmstudio_model: request.lmstudio_model.clone(),
+        backend,
+        target_lufs: request.target_lufs,
+        bit_depth: request.bit_depth,
+        preset,
+        no_limiter: request.no_limiter,
+    };
+
+    let result = stems::run_stem_master(&job, &config)
+        .await
+        .map_err(|e| mastering_error_to_response(e.into()))?;
+
+    Ok(MasterResult {
+        output_path: result.output_path.to_string_lossy().to_string(),
+        backend_used: result.backend_used,
+        pre_analysis: result.pre_analysis.map(|a| a.into()),
+        post_analysis: result.post_analysis.map(|a| a.into()),
+    })
 }
 
 #[tauri::command]

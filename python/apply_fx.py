@@ -72,6 +72,14 @@ def apply_effects(input_path, output_path, params, bit_depth):
     )
     from pedalboard.io import AudioFile
 
+    # "stem" mode is used for individual stems that will be summed with
+    # others later at unity gain. It applies EQ only — no compression, no
+    # gain changes, no limiting — so a stem's level relative to the other
+    # stems (i.e. the mix balance the user set in their DAW) is never
+    # touched. All loudness/dynamics happen exactly once, on the final
+    # summed mix, via the normal "master" mode below.
+    mode = params.get("mode", "master")
+
     board = Pedalboard()
 
     # EQ bands
@@ -91,61 +99,74 @@ def apply_effects(input_path, output_path, params, bit_depth):
         elif band_type == "peak":
             board.append(PeakFilter(cutoff_frequency_hz=freq, gain_db=gain, q=q))
 
-    # Compression
     comp = params.get("compression", {})
-    if comp:
-        board.append(Compressor(
-            threshold_db=comp.get("threshold_db", -20),
-            ratio=comp.get("ratio", 4),
-            attack_ms=comp.get("attack_ms", 10),
-            release_ms=comp.get("release_ms", 100),
-        ))
-
-    # Makeup gain from compression
-    makeup = comp.get("makeup_gain_db", 0)
-    if abs(makeup) > 0.1:
-        board.append(Gain(gain_db=makeup))
-
-    # Limiter
     limiter_params = params.get("limiter", {})
-    if limiter_params.get("enabled", True):
-        ceiling = limiter_params.get("ceiling_db", -1.0)
-        release = limiter_params.get("release_ms", 50)
-        board.append(Limiter(
-            threshold_db=ceiling,
-            release_ms=release,
-        ))
+
+    if mode != "stem":
+        # Compression
+        if comp:
+            board.append(Compressor(
+                threshold_db=comp.get("threshold_db", -20),
+                ratio=comp.get("ratio", 4),
+                attack_ms=comp.get("attack_ms", 10),
+                release_ms=comp.get("release_ms", 100),
+            ))
+
+        # Makeup gain from compression
+        makeup = comp.get("makeup_gain_db", 0)
+        if abs(makeup) > 0.1:
+            board.append(Gain(gain_db=makeup))
+
+        # Limiter
+        if limiter_params.get("enabled", True):
+            ceiling = limiter_params.get("ceiling_db", -1.0)
+            release = limiter_params.get("release_ms", 50)
+            board.append(Limiter(
+                threshold_db=ceiling,
+                release_ms=release,
+            ))
 
     # Process
     with AudioFile(input_path) as f:
         sample_rate = f.samplerate
         audio = f.read(f.frames)
 
-    # Apply stereo width adjustment
-    stereo = params.get("stereo", {})
-    width = stereo.get("width", 1.0)
-    if audio.shape[0] == 2 and abs(width - 1.0) > 0.01:
-        mid = (audio[0] + audio[1]) / 2.0
-        side = (audio[0] - audio[1]) / 2.0
-        side *= width
-        audio[0] = mid + side
-        audio[1] = mid - side
+    if mode != "stem":
+        # Apply stereo width adjustment
+        stereo = params.get("stereo", {})
+        width = stereo.get("width", 1.0)
+        if audio.shape[0] == 2 and abs(width - 1.0) > 0.01:
+            mid = (audio[0] + audio[1]) / 2.0
+            side = (audio[0] - audio[1]) / 2.0
+            side *= width
+            audio[0] = mid + side
+            audio[1] = mid - side
 
-    # Apply the pedalboard chain
+    # Apply the pedalboard chain (EQ only in stem mode)
     processed = board(audio, sample_rate)
 
-    # Loudness normalization toward target LUFS
-    target_lufs = params.get("target_lufs", -14.0)
-    current_rms = np.sqrt(np.mean(processed ** 2))
-    if current_rms > 1e-10:
-        current_db = 20 * np.log10(current_rms)
-        # Approximate LUFS as RMS - 0.691
-        current_lufs_approx = current_db - 0.691
-        gain_needed = target_lufs - current_lufs_approx
-        # Limit the gain adjustment to avoid extreme changes
-        gain_needed = np.clip(gain_needed, -12.0, 12.0)
-        gain_linear = 10 ** (gain_needed / 20.0)
-        processed *= gain_linear
+    if mode != "stem":
+        # Loudness normalization toward target LUFS
+        target_lufs = params.get("target_lufs", -14.0)
+        current_rms = np.sqrt(np.mean(processed ** 2))
+        if current_rms > 1e-10:
+            current_db = 20 * np.log10(current_rms)
+            # Approximate LUFS as RMS - 0.691
+            current_lufs_approx = current_db - 0.691
+            gain_needed = target_lufs - current_lufs_approx
+            # Limit the gain adjustment to avoid extreme changes
+            gain_needed = np.clip(gain_needed, -12.0, 12.0)
+            gain_linear = 10 ** (gain_needed / 20.0)
+            processed *= gain_linear
+
+        # Final safety ceiling. This runs unconditionally, after the loudness
+        # gain stage above, regardless of whether the AI chose to enable the
+        # creative limiter earlier in the chain — otherwise the loudness gain
+        # can push the output past 0 dBFS with nothing left to catch it.
+        ceiling_db = limiter_params.get("ceiling_db", -1.0)
+        processed = Limiter(threshold_db=ceiling_db, release_ms=50)(processed, sample_rate)
+        ceiling_linear = 10 ** (ceiling_db / 20.0)
+        processed = np.clip(processed, -ceiling_linear, ceiling_linear)
 
     # Write output
     subtype_map = {16: "PCM_16", 24: "PCM_24", 32: "FLOAT"}
@@ -159,33 +180,41 @@ def apply_effects_fallback(input_path, output_path, params, bit_depth):
     """Minimal fallback using only numpy and soundfile."""
     import soundfile as sf
 
+    mode = params.get("mode", "master")
+
     audio, sample_rate = sf.read(input_path, always_2d=True)
     audio = audio.T  # channels x samples
 
-    # Simple stereo width
-    stereo = params.get("stereo", {})
-    width = stereo.get("width", 1.0)
-    if audio.shape[0] == 2 and abs(width - 1.0) > 0.01:
-        mid = (audio[0] + audio[1]) / 2.0
-        side = (audio[0] - audio[1]) / 2.0
-        side *= width
-        audio[0] = mid + side
-        audio[1] = mid - side
+    # EQ-only "stem" mode has no simple-EQ path in this numpy fallback (that
+    # requires pedalboard's filters), so a stem just passes through untouched
+    # rather than accidentally getting gain/level changes applied to it.
+    if mode != "stem":
+        # Simple stereo width
+        stereo = params.get("stereo", {})
+        width = stereo.get("width", 1.0)
+        if audio.shape[0] == 2 and abs(width - 1.0) > 0.01:
+            mid = (audio[0] + audio[1]) / 2.0
+            side = (audio[0] - audio[1]) / 2.0
+            side *= width
+            audio[0] = mid + side
+            audio[1] = mid - side
 
-    # Simple gain for loudness target
-    target_lufs = params.get("target_lufs", -14.0)
-    current_rms = np.sqrt(np.mean(audio ** 2))
-    if current_rms > 1e-10:
-        current_db = 20 * np.log10(current_rms)
-        current_lufs_approx = current_db - 0.691
-        gain_needed = target_lufs - current_lufs_approx
-        gain_needed = np.clip(gain_needed, -12.0, 12.0)
-        gain_linear = 10 ** (gain_needed / 20.0)
-        audio *= gain_linear
+        # Simple gain for loudness target
+        target_lufs = params.get("target_lufs", -14.0)
+        current_rms = np.sqrt(np.mean(audio ** 2))
+        if current_rms > 1e-10:
+            current_db = 20 * np.log10(current_rms)
+            current_lufs_approx = current_db - 0.691
+            gain_needed = target_lufs - current_lufs_approx
+            gain_needed = np.clip(gain_needed, -12.0, 12.0)
+            gain_linear = 10 ** (gain_needed / 20.0)
+            audio *= gain_linear
 
-    # Simple limiter
-    limiter = params.get("limiter", {})
-    if limiter.get("enabled", True):
+        # Final safety ceiling. This runs unconditionally, after the loudness
+        # gain stage above, regardless of the AI-chosen limiter "enabled" flag —
+        # otherwise the loudness gain can push the output past 0 dBFS with
+        # nothing left to catch it.
+        limiter = params.get("limiter", {})
         ceiling_db = limiter.get("ceiling_db", -1.0)
         ceiling_linear = 10 ** (ceiling_db / 20.0)
         peak = np.max(np.abs(audio))

@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod gpu;
 pub mod pipeline;
+pub mod stems;
 pub mod types;
 
 // Re-export commonly used types

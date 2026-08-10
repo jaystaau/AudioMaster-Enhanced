@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::process::Command;
 use tracing::{debug, info};
 
 use super::{BackendOutput, MasteringOptions};
 use crate::analysis;
 use crate::config::Config;
-use crate::types::{AiProvider, MasteringParams};
+use crate::types::{AiProvider, EqBand, MasteringParams};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LmStudioModel {
@@ -64,7 +65,9 @@ impl AiBackend {
 
         // Step 2: Ask the AI for mastering parameters
         let prompt = build_mastering_prompt(&analysis_json, opts);
-        let ai_response = self.call_ai(&prompt).await?;
+        let ai_response = self
+            .call_ai(&prompt, SYSTEM_PROMPT, LMSTUDIO_SYSTEM_PROMPT)
+            .await?;
         debug!("AI response:\n{ai_response}");
 
         // Step 3: Parse mastering parameters from AI response
@@ -115,24 +118,50 @@ impl AiBackend {
         })
     }
 
-    async fn call_ai(&self, prompt: &str) -> Result<String> {
+    /// Suggest light corrective EQ for a single isolated stem (not a full mix).
+    /// Only the `eq` field of the AI's response is used — the model is told
+    /// explicitly not to touch level or dynamics, since stems are summed at
+    /// unity gain later and any per-stem gain change here would silently
+    /// alter the mix balance the user set when exporting from their DAW.
+    pub async fn suggest_stem_eq(&self, input_path: &Path) -> Result<Vec<EqBand>> {
+        let analysis = analysis::analyze_file(input_path).await?;
+        let analysis_json = serde_json::to_string_pretty(&analysis)?;
+        debug!("Stem analysis ({}):\n{analysis_json}", input_path.display());
+
+        let role_hint = infer_stem_role(input_path);
+        let prompt = build_stem_eq_prompt(&analysis_json, role_hint);
+        let response = self
+            .call_ai(&prompt, STEM_EQ_SYSTEM_PROMPT, STEM_EQ_LMSTUDIO_SYSTEM_PROMPT)
+            .await?;
+        debug!("Stem EQ response:\n{response}");
+
+        let params = parse_mastering_params(&response)?;
+        Ok(params.eq)
+    }
+
+    async fn call_ai(
+        &self,
+        prompt: &str,
+        system_prompt: &str,
+        lmstudio_system_prompt: &str,
+    ) -> Result<String> {
         match self.provider {
-            AiProvider::Ollama => self.call_ollama(prompt).await,
-            AiProvider::LmStudio => self.call_lmstudio(prompt).await,
-            AiProvider::KeyhanStudio => self.call_keyhanstudio(prompt).await,
-            AiProvider::OpenAi => self.call_openai(prompt).await,
-            AiProvider::Anthropic => self.call_anthropic(prompt).await,
+            AiProvider::Ollama => self.call_ollama(prompt, system_prompt).await,
+            AiProvider::LmStudio => self.call_lmstudio(prompt, lmstudio_system_prompt).await,
+            AiProvider::KeyhanStudio => self.call_keyhanstudio(prompt, system_prompt).await,
+            AiProvider::OpenAi => self.call_openai(prompt, system_prompt).await,
+            AiProvider::Anthropic => self.call_anthropic(prompt, system_prompt).await,
         }
     }
 
-    async fn call_ollama(&self, prompt: &str) -> Result<String> {
+    async fn call_ollama(&self, prompt: &str, system_prompt: &str) -> Result<String> {
         let client = reqwest::Client::new();
         let url = format!("{}/api/generate", self.ollama_endpoint);
 
         let body = serde_json::json!({
             "model": self.ollama_model,
             "prompt": prompt,
-            "system": SYSTEM_PROMPT,
+            "system": system_prompt,
             "stream": false,
             "format": "json",
         });
@@ -160,7 +189,7 @@ impl AiBackend {
         Ok(response)
     }
 
-    async fn call_keyhanstudio(&self, prompt: &str) -> Result<String> {
+    async fn call_keyhanstudio(&self, prompt: &str, system_prompt: &str) -> Result<String> {
         anyhow::ensure!(
             !self.keyhanstudio_endpoint.is_empty(),
             "KeyhanStudio endpoint not configured. Set it in ~/.config/mastering/config.toml"
@@ -170,7 +199,7 @@ impl AiBackend {
 
         let body = serde_json::json!({
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt}
             ],
             "response_format": { "type": "json_object" },
@@ -200,7 +229,7 @@ impl AiBackend {
         Ok(content)
     }
 
-    async fn call_openai(&self, prompt: &str) -> Result<String> {
+    async fn call_openai(&self, prompt: &str, system_prompt: &str) -> Result<String> {
         anyhow::ensure!(
             !self.openai_api_key.is_empty(),
             "OpenAI API key not configured. Set it in ~/.config/mastering/config.toml"
@@ -211,7 +240,7 @@ impl AiBackend {
         let body = serde_json::json!({
             "model": self.openai_model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt}
             ],
             "response_format": { "type": "json_object" },
@@ -241,7 +270,7 @@ impl AiBackend {
         Ok(content)
     }
 
-    async fn call_anthropic(&self, prompt: &str) -> Result<String> {
+    async fn call_anthropic(&self, prompt: &str, system_prompt: &str) -> Result<String> {
         anyhow::ensure!(
             !self.anthropic_api_key.is_empty(),
             "Anthropic API key not configured. Set it in ~/.config/mastering/config.toml"
@@ -252,7 +281,7 @@ impl AiBackend {
         let body = serde_json::json!({
             "model": self.anthropic_model,
             "max_tokens": 4096,
-            "system": SYSTEM_PROMPT,
+            "system": system_prompt,
             "messages": [
                 {"role": "user", "content": prompt}
             ],
@@ -284,7 +313,7 @@ impl AiBackend {
         Ok(content)
     }
 
-    async fn call_lmstudio(&self, prompt: &str) -> Result<String> {
+    async fn call_lmstudio(&self, prompt: &str, system_prompt: &str) -> Result<String> {
         let client = reqwest::Client::new();
         let url = format!(
             "{}/chat/completions",
@@ -294,7 +323,7 @@ impl AiBackend {
         let body = serde_json::json!({
             "model": self.lmstudio_model,
             "messages": [
-                {"role": "system", "content": LMSTUDIO_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt}
             ],
             "response_format": {
@@ -476,6 +505,47 @@ band_type must be one of: low_shelf, high_shelf, peak, low_pass, high_pass
 Value ranges: EQ gain -6 to +6 dB, Q 0.3 to 5.0, compression ratio 1.0 to 6.0, stereo width 0.5 to 1.5.
 IMPORTANT: Return ONLY the JSON object. No other text."#;
 
+const STEM_EQ_SYSTEM_PROMPT: &str = r#"You are a professional audio mixing engineer AI. You are given analysis data for ONE ISOLATED STEM (a single instrument or vocal track) from a larger multitrack mix — not a finished master. This stem will later be summed with other stems and the COMBINED mix will be mastered separately as its own step. You must NOT do anything here that changes this stem's level or dynamics.
+
+Your only job is to suggest light corrective EQ for this stem in isolation, based on its own frequency content. Do not boost or cut by more than 3 dB per band. If the stem already looks tonally clean, return an empty eq array — doing nothing is a valid and often correct answer. You respond ONLY with valid JSON, no explanations.
+
+The JSON must have this exact structure (required by the schema, but only "eq" will actually be used — leave every other field at these neutral defaults exactly):
+{
+  "eq": [
+    {"frequency": 200.0, "gain_db": -1.5, "q": 1.0, "band_type": "peak"}
+  ],
+  "compression": {"threshold_db": -20.0, "ratio": 1.0, "attack_ms": 10.0, "release_ms": 100.0, "knee_db": 6.0, "makeup_gain_db": 0.0},
+  "limiter": {"enabled": false, "ceiling_db": -1.0, "release_ms": 50.0},
+  "stereo": {"width": 1.0, "balance": 0.0},
+  "target_lufs": -14.0
+}
+
+band_type must be one of: low_shelf, high_shelf, peak, low_pass, high_pass"#;
+
+const STEM_EQ_LMSTUDIO_SYSTEM_PROMPT: &str = r#"You are a professional audio mixing engineer. You are given analysis data for ONE ISOLATED STEM (a single instrument or vocal track) from a larger multitrack mix — not a finished master. This stem will later be summed with other stems and the COMBINED mix will be mastered separately as its own step, so this pass must NOT change this stem's level or dynamics in any way.
+
+Your only job here is light corrective EQ:
+- Look at the frequency_bands breakdown for this stem specifically and identify anything genuinely excessive or lacking for what this element sounds like it is (e.g. muddy low-mids, harsh presence, missing air).
+- Suggest at most 1-3 EQ bands, each no more than +/-3 dB.
+- If the stem already looks tonally clean, return an empty eq array — doing nothing is a valid and often correct answer.
+- Do not suggest compression, limiting, gain changes, or stereo width changes — this is EQ only, every other field below must stay at its neutral default.
+
+You output ONLY valid JSON — no explanations, no markdown, no commentary.
+
+OUTPUT this exact JSON structure (required by the schema, but only "eq" is used — leave every other field at these neutral defaults exactly):
+{
+  "eq": [
+    {"frequency": 200.0, "gain_db": -1.5, "q": 1.0, "band_type": "peak"}
+  ],
+  "compression": {"threshold_db": -20.0, "ratio": 1.0, "attack_ms": 10.0, "release_ms": 100.0, "knee_db": 6.0, "makeup_gain_db": 0.0},
+  "limiter": {"enabled": false, "ceiling_db": -1.0, "release_ms": 50.0},
+  "stereo": {"width": 1.0, "balance": 0.0},
+  "target_lufs": -14.0
+}
+
+band_type must be one of: low_shelf, high_shelf, peak, low_pass, high_pass
+IMPORTANT: Return ONLY the JSON object. No other text."#;
+
 /// JSON Schema for `MasteringParams`, used to constrain LM Studio's structured output
 /// so the local model can't drift away from the fields the parser expects.
 fn mastering_params_json_schema() -> serde_json::Value {
@@ -551,6 +621,55 @@ No Limiter: {no_limiter}{preset_info}
 Provide your mastering parameters as a JSON object with keys: eq, compression, limiter, stereo, target_lufs."#,
         target_lufs = opts.target_lufs,
         no_limiter = opts.no_limiter,
+    )
+}
+
+/// Best-effort guess at what a stem is from its filename, to give the AI a
+/// little more context than the frequency analysis alone. Returns `None`
+/// (rather than guessing wrong) when nothing matches.
+fn infer_stem_role(path: &Path) -> Option<&'static str> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if name.contains("bass") || name.contains("sub") {
+        Some("bass")
+    } else if name.contains("vocal") || name.contains("vox") || name.contains("vcl") {
+        Some("vocals")
+    } else if name.contains("drum")
+        || name.contains("kick")
+        || name.contains("snare")
+        || name.contains("perc")
+        || name.contains("hat")
+    {
+        Some("drums/percussion")
+    } else if name.contains("synth")
+        || name.contains("lead")
+        || name.contains("pad")
+        || name.contains("chord")
+        || name.contains("keys")
+    {
+        Some("synth/melodic element")
+    } else {
+        None
+    }
+}
+
+fn build_stem_eq_prompt(analysis_json: &str, role_hint: Option<&str>) -> String {
+    let role_line = match role_hint {
+        Some(role) => format!("\nThis stem appears to be: {role}."),
+        None => String::new(),
+    };
+
+    format!(
+        r#"This is ONE ISOLATED STEM from a larger multitrack mix — not the full mix. It will be summed with other stems later at unity gain, so do not suggest anything that changes its level or dynamics, only EQ.{role_line}
+
+Stem Audio Analysis:
+{analysis_json}
+
+Provide a JSON object with keys: eq, compression, limiter, stereo, target_lufs (the schema requires all of these, but only "eq" will actually be used — leave compression/limiter/stereo/target_lufs at their neutral default values). Suggest only light corrective EQ for this stem in isolation, no more than +/-3 dB per band, and prefer an empty eq array if nothing needs correcting."#
     )
 }
 
@@ -657,6 +776,29 @@ I recommend using these settings."#;
         assert!(prompt.contains("streaming"), "Should contain preset name");
         assert!(prompt.contains("14"), "Should contain LUFS value");
         assert!(prompt.contains("true"), "Should contain no_limiter flag");
+    }
+
+    #[test]
+    fn test_build_stem_eq_prompt_no_role() {
+        let prompt = build_stem_eq_prompt("{}", None);
+        assert!(prompt.contains("ISOLATED STEM"), "Should mark this as a stem, not a full mix");
+        assert!(prompt.contains("unity gain"), "Should mention unity-gain summing");
+        assert!(!prompt.contains("This stem appears to be"), "Should omit role line when None");
+    }
+
+    #[test]
+    fn test_build_stem_eq_prompt_with_role() {
+        let prompt = build_stem_eq_prompt("{}", Some("bass"));
+        assert!(prompt.contains("This stem appears to be: bass."), "Should include the role hint");
+    }
+
+    #[test]
+    fn test_infer_stem_role() {
+        assert_eq!(infer_stem_role(Path::new("Bass.wav")), Some("bass"));
+        assert_eq!(infer_stem_role(Path::new("Lead Vocals.wav")), Some("vocals"));
+        assert_eq!(infer_stem_role(Path::new("Kick_01.wav")), Some("drums/percussion"));
+        assert_eq!(infer_stem_role(Path::new("Synth Lead.wav")), Some("synth/melodic element"));
+        assert_eq!(infer_stem_role(Path::new("Track 07.wav")), None);
     }
 
     #[test]
